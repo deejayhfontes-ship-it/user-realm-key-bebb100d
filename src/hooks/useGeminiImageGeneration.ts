@@ -435,7 +435,13 @@ function buildCompositionRules(config: GenerationConfig, referenceImages: Refere
 function classifyError(err: any): { is429: boolean; is5xx: boolean; isRetryable: boolean; isDeprecated: boolean } {
     const msg = err?.message || '';
     const status = err?.status || err?.httpCode || 0;
+    // 402 / "prepayment credits are depleted" = saldo pré-pago zerado no AI Studio.
+    // Mesma família do 429 (é da conta, não do modelo): não adianta trocar modelo.
+    const isDepleted =
+        status === 402 || msg.includes('402') ||
+        /prepay(ment)? credits? (are|is) depleted/i.test(msg) || msg.includes('depleted');
     const is429 =
+        isDepleted ||
         msg.includes('429') || status === 429 || msg.includes('quota') || msg.includes('RESOURCE_EXHAUSTED');
     const is5xx =
         msg.includes('503') || msg.includes('500') || status === 503 || status === 500 ||
@@ -524,6 +530,9 @@ async function callWithKeyPool<T>(
 
     // Mensagem diagnóstica — mantém o trecho "falharam após múltiplas tentativas"
     // (classifyError usa esse texto para acionar o fallback de modelos)
+    if (/depleted|402/i.test(ultimoErro)) {
+        throw new Error(`Chaves falharam após múltiplas tentativas: SALDO ESGOTADO (402) — os créditos pré-pagos do Google AI Studio acabaram. Recarregue em aistudio.google.com → Billing e depois registre a recarga no medidor $ do gerador. Detalhe: ${ultimoErro.substring(0, 200)}`);
+    }
     if (saw429 && !saw5xx) {
         throw new Error(`Chaves falharam após múltiplas tentativas: COTA ESGOTADA (429) nas ${keys.length} key(s). Adicione billing no Google AI Studio (aistudio.google.com) ou cadastre mais keys no painel Provedores IA. Cota gratuita reseta à meia-noite (horário do Pacífico, ~4h da manhã no Brasil). Detalhe: ${ultimoErro.substring(0, 300)}`);
     }
@@ -570,7 +579,7 @@ async function callWithModelFallback<T>(
             const { is429, is5xx, isDeprecated } = classifyError(err);
             // Cota estourada é da CHAVE, não do modelo: trocar de modelo não resolve
             // e ainda faz o usuário ver "modelo indisponível" no lugar de "cota esgotada".
-            const cotaEsgotada = String(err?.message || '').includes('COTA ESGOTADA');
+            const cotaEsgotada = /COTA ESGOTADA|SALDO ESGOTADO/.test(String(err?.message || ''));
             if ((cotaEsgotada || (is429 && !is5xx)) && !isDeprecated) throw err;
             if (isDeprecated) {
                 // Modelo descontinuado (404/NOT_FOUND) — tenta o próximo
@@ -776,8 +785,7 @@ export function useGeminiImageGeneration() {
             recordUsage({
                 model: textModel,
                 kind: 'text',
-                inputTokens: response.usageMetadata?.promptTokenCount,
-                outputTokens: response.usageMetadata?.candidatesTokenCount,
+                usage: response.usageMetadata,
             });
             return text.trim();
         });
@@ -877,8 +885,7 @@ export function useGeminiImageGeneration() {
                     recordUsage({
                         model: imageModel,
                         kind: 'image',
-                        inputTokens: response.usageMetadata?.promptTokenCount,
-                        outputTokens: response.usageMetadata?.candidatesTokenCount,
+                        usage: response.usageMetadata,
                         images: 1,
                     });
                     return {
@@ -981,8 +988,7 @@ EDIT SCOPE: Apply changes ONLY within the designated edit area.` },
                                 recordUsage({
                                     model: modelToUse,
                                     kind: 'image',
-                                    inputTokens: response.usageMetadata?.promptTokenCount,
-                                    outputTokens: response.usageMetadata?.candidatesTokenCount,
+                                    usage: response.usageMetadata,
                                     images: 1,
                                 });
                                 return {
@@ -1072,8 +1078,7 @@ EDIT SCOPE: Apply changes ONLY within the designated edit area.` },
                                 recordUsage({
                                     model: modelToUse,
                                     kind: 'image',
-                                    inputTokens: response.usageMetadata?.promptTokenCount,
-                                    outputTokens: response.usageMetadata?.candidatesTokenCount,
+                                    usage: response.usageMetadata,
                                     images: 1,
                                 });
                                 return {
@@ -1153,8 +1158,7 @@ Retorne um JSON com os campos: pose, clothing, lighting, cameraAngle, suggestedP
             recordUsage({
                 model: textModel,
                 kind: 'text',
-                inputTokens: response.usageMetadata?.promptTokenCount,
-                outputTokens: response.usageMetadata?.candidatesTokenCount,
+                usage: response.usageMetadata,
             });
             console.log('[ExtractRef] Response text:', text?.substring(0, 200));
             try {
@@ -1209,8 +1213,7 @@ Return a JSON array of exactly 5 scene descriptions in Portuguese (Brazil). Each
             recordUsage({
                 model: textModel,
                 kind: 'text',
-                inputTokens: response.usageMetadata?.promptTokenCount,
-                outputTokens: response.usageMetadata?.candidatesTokenCount,
+                usage: response.usageMetadata,
             });
             try {
                 const jsonMatch = text.match(/\[[\s\S]*\]/);
