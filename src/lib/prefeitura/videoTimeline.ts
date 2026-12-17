@@ -33,6 +33,9 @@ export interface VideoConfig {
   fontSize: number; // fonte da manchete (45-55, mesma regra do gerador de stories)
   accentColor: string;     // cor de destaque: gradiente de fundo e tarja da secretaria
   accentTextColor: string; // cor do texto dentro da tarja
+  /** Duração (ms) de cada segmento. Vídeo = duração real do arquivo; foto = padrão.
+   *  Ausente → todos os segmentos iguais (comportamento antigo). */
+  segmentDurations?: number[];
 }
 
 export type MediaElement = HTMLImageElement | HTMLVideoElement;
@@ -57,6 +60,52 @@ export function getTotalDuration(photoCount: number): number {
 
 export function getSegmentDuration(photoCount: number): number {
   return getTotalDuration(photoCount) / Math.max(1, photoCount);
+}
+
+/** Teto do Stories/Reels. Acima disso o Instagram corta. */
+export const MAX_VIDEO_DURATION_MS = 60000;
+
+/**
+ * Duração de cada segmento: vídeo toca inteiro (duração real do arquivo),
+ * foto fica com o padrão (10s sozinha, 6s em dupla, 5s em trio). Se a soma
+ * passar do teto, encolhe tudo proporcionalmente — melhor um vídeo um pouco
+ * cortado do que um story que o Instagram rejeita.
+ */
+export function getSegmentDurations(
+  photoCount: number,
+  mediaDurationsMs: Array<number | null | undefined>
+): number[] {
+  const base = getSegmentDuration(photoCount);
+  const segs: number[] = [];
+  for (let i = 0; i < photoCount; i++) {
+    const d = mediaDurationsMs[i];
+    segs.push(d && Number.isFinite(d) && d > 0 ? Math.round(d) : base);
+  }
+  const total = segs.reduce((a, b) => a + b, 0);
+  if (total <= MAX_VIDEO_DURATION_MS) return segs;
+  const k = MAX_VIDEO_DURATION_MS / total;
+  return segs.map((v) => Math.floor(v * k));
+}
+
+/** Instante (ms) em que cada segmento começa. */
+export function getSegmentOffsets(durations: number[]): number[] {
+  const offsets: number[] = [];
+  let acc = 0;
+  for (const d of durations) {
+    offsets.push(acc);
+    acc += d;
+  }
+  return offsets;
+}
+
+/** Índice do segmento visível em tMs. */
+export function getSegmentIndexAt(tMs: number, durations: number[]): number {
+  let acc = 0;
+  for (let i = 0; i < durations.length; i++) {
+    acc += durations[i];
+    if (tMs < acc) return i;
+  }
+  return Math.max(0, durations.length - 1);
 }
 
 const easeInOutSine = (p: number) => -(Math.cos(Math.PI * p) - 1) / 2;
@@ -117,12 +166,15 @@ interface SegmentState {
 }
 
 // Retorna quais fotos desenhar em tMs (1 ou 2 durante o crossfade)
-function getActiveSegments(tMs: number, photoCount: number): SegmentState[] {
-  const segMs = getSegmentDuration(photoCount);
-  const total = getTotalDuration(photoCount);
+function getActiveSegments(tMs: number, photoCount: number, durations?: number[]): SegmentState[] {
+  const segs = durations && durations.length === photoCount
+    ? durations
+    : Array.from({ length: photoCount }, () => getSegmentDuration(photoCount));
+  const total = segs.reduce((a, b) => a + b, 0);
   const t = Math.max(0, Math.min(total - 1, tMs));
-  const index = Math.min(photoCount - 1, Math.floor(t / segMs));
-  const local = t - index * segMs;
+  const index = getSegmentIndexAt(t, segs);
+  const segMs = segs[index];
+  const local = t - getSegmentOffsets(segs)[index];
   const current: SegmentState = { index, alpha: 1, progress: local / segMs };
 
   // Últimos CROSSFADE_MS do segmento: próxima foto entra por cima
@@ -225,7 +277,7 @@ export function drawFrame(
 
   // Mídias em tela cheia sequenciais, com crossfade (Ken Burns só em foto —
   // vídeo já tem movimento próprio)
-  for (const segment of getActiveSegments(tMs, config.photoCount)) {
+  for (const segment of getActiveSegments(tMs, config.photoCount, config.segmentDurations)) {
     const el = assets.media[segment.index];
     if (!el) continue;
     const settings = config.imageSettings[segment.index];

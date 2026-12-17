@@ -33,6 +33,10 @@ import {
   loadFonts,
   loadImage,
   loadVideo,
+  getSegmentDurations,
+  getSegmentOffsets,
+  getSegmentIndexAt,
+  MAX_VIDEO_DURATION_MS,
 } from "@/lib/prefeitura/videoTimeline";
 import { exportVideo, pickSupportedMimeType } from "@/hooks/useCanvasVideoExport";
 
@@ -107,6 +111,8 @@ const GeradorVideo = ({ embutido = false }: { embutido?: boolean } = {}) => {
   const [isExporting, setIsExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState(0);
   const [draggingIndex, setDraggingIndex] = useState<number | null>(null);
+  // Duração real (ms) de cada mídia já carregada — vídeo traz a dele, foto fica null
+  const [mediaDurations, setMediaDurations] = useState<Array<number | null>>([null, null, null]);
 
   const previewCanvasRef = useRef<HTMLCanvasElement>(null);
   const fileInputRefs = useRef<(HTMLInputElement | null)[]>([null, null, null]);
@@ -124,7 +130,14 @@ const GeradorVideo = ({ embutido = false }: { embutido?: boolean } = {}) => {
   });
 
   const fontSize = fontSizeOverride ?? calculateFontSize(descricao);
-  const totalDuration = getTotalDuration(photoCount);
+  // Só vale a duração de slot que ainda é vídeo (ao trocar por foto ou remover, volta ao padrão)
+  const effectiveDurations = mediaDurations.map((d, i) => (backgroundMedia[i]?.isVideo ? d : null));
+  const segmentDurations = getSegmentDurations(photoCount, effectiveDurations);
+  const segmentOffsets = getSegmentOffsets(segmentDurations);
+  const totalDuration = segmentDurations.reduce((a, b) => a + b, 0);
+  const durationCapped = effectiveDurations
+    .slice(0, photoCount)
+    .some((d, i) => d && d > segmentDurations[i] + 1);
 
   // Config sempre atual para o loop de desenho
   configRef.current = {
@@ -137,6 +150,7 @@ const GeradorVideo = ({ embutido = false }: { embutido?: boolean } = {}) => {
     fontSize,
     accentColor: colorPreset.cor,
     accentTextColor: colorPreset.textoTarja,
+    segmentDurations,
   };
 
   const hasRequiredImages = useCallback(() => {
@@ -207,6 +221,15 @@ const GeradorVideo = ({ embutido = false }: { embutido?: boolean } = {}) => {
         ]);
         if (cancelled) return;
         assetsRef.current = { media, mask };
+        setMediaDurations((prev) => {
+          const next = [...prev];
+          media.forEach((el, i) => {
+            next[i] = el instanceof HTMLVideoElement && Number.isFinite(el.duration) && el.duration > 0
+              ? el.duration * 1000
+              : null;
+          });
+          return next;
+        });
         drawPreviewFrame(previewTimeRef.current, true);
       } catch (error) {
         console.error("Erro ao carregar mídias do vídeo:", error);
@@ -264,10 +287,9 @@ const GeradorVideo = ({ embutido = false }: { embutido?: boolean } = {}) => {
     // Vídeos acompanham o scrub
     const assets = assetsRef.current;
     if (assets) {
-      const segMs = totalDuration / photoCount;
       assets.media.forEach((el, i) => {
         if (el instanceof HTMLVideoElement && el.duration) {
-          const local = Math.max(0, (tMs - i * segMs) / 1000);
+          const local = Math.max(0, (tMs - (segmentOffsets[i] ?? 0)) / 1000);
           el.currentTime = local % el.duration;
         }
       });
@@ -346,8 +368,7 @@ const GeradorVideo = ({ embutido = false }: { embutido?: boolean } = {}) => {
   const handlePreviewMouseDown = (e: React.MouseEvent) => {
     if (isPlaying || !hasRequiredImages()) return;
     e.preventDefault();
-    const segMs = totalDuration / photoCount;
-    const index = Math.min(photoCount - 1, Math.floor(previewTimeRef.current / segMs));
+    const index = getSegmentIndexAt(previewTimeRef.current, segmentDurations);
     setDraggingIndex(index);
 
     const startX = e.clientX;
@@ -397,18 +418,37 @@ const GeradorVideo = ({ embutido = false }: { embutido?: boolean } = {}) => {
       if (!ctx) throw new Error("Canvas 2D indisponível");
       await loadFonts();
 
-      // Vídeos de fundo tocam do início durante a gravação (tempo real)
+      // Gravação é em tempo real: cada vídeo recomeça do zero quando o segmento
+      // dele entra (antes todos tocavam juntos desde o início, e o 2º vídeo já
+      // chegava adiantado no próprio segmento).
       for (const el of assets.media) {
         if (el instanceof HTMLVideoElement) {
+          el.pause();
           el.currentTime = 0;
-          await el.play().catch(() => undefined);
         }
       }
+      let activeSegment = -1;
+      const startSegment = (idx: number) => {
+        const el = assets.media[idx];
+        if (el instanceof HTMLVideoElement) {
+          el.currentTime = 0;
+          el.play().catch(() => undefined);
+        }
+      };
 
       const result = await exportVideo({
         canvas: exportCanvas,
         durationMs: totalDuration,
-        draw: (tMs) => drawFrame(ctx, assets, config, tMs),
+        draw: (tMs) => {
+          const idx = getSegmentIndexAt(tMs, segmentDurations);
+          if (idx !== activeSegment) {
+            activeSegment = idx;
+            startSegment(idx);
+            // Crossfade: o próximo já aparece nos últimos instantes do atual
+            if (idx + 1 < photoCount) startSegment(idx + 1);
+          }
+          drawFrame(ctx, assets, config, tMs);
+        },
         onProgress: setExportProgress,
       });
 
@@ -476,7 +516,12 @@ const GeradorVideo = ({ embutido = false }: { embutido?: boolean } = {}) => {
               </div>
               <p className="text-xs text-muted-foreground mt-2">
                 Duração do vídeo: {formatTime(totalDuration)} — fotos ganham zoom suave; vídeos
-                tocam direto (sem áudio). Tudo passa em sequência com transição.
+                tocam inteiros (sem áudio), do tamanho do arquivo. Tudo passa em sequência com transição.
+                {durationCapped && (
+                  <span className="block text-amber-500 mt-1">
+                    Soma passou de {formatTime(MAX_VIDEO_DURATION_MS)} (limite do Stories) — os vídeos foram encurtados proporcionalmente.
+                  </span>
+                )}
               </p>
             </div>
 
