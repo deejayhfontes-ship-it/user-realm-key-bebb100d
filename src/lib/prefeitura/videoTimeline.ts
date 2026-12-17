@@ -449,8 +449,30 @@ export function loadVideo(src: string): Promise<HTMLVideoElement> {
     video.playsInline = true;
     video.preload = "auto";
     video.crossOrigin = "anonymous";
-    video.onloadeddata = () => resolve(video);
     video.onerror = () => reject(new Error("Falha ao carregar vídeo"));
+    video.onloadeddata = () => {
+      // MP4 de celular/WhatsApp às vezes vem com índice no fim do arquivo e o
+      // Chrome reporta duration = Infinity. Truque padrão: pula pro "fim" e o
+      // navegador descobre a duração real em durationchange.
+      if (Number.isFinite(video.duration) && video.duration > 0) {
+        resolve(video);
+        return;
+      }
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        video.removeEventListener("durationchange", onChange);
+        video.currentTime = 0;
+        resolve(video);
+      };
+      const onChange = () => {
+        if (Number.isFinite(video.duration) && video.duration > 0) finish();
+      };
+      video.addEventListener("durationchange", onChange);
+      video.currentTime = 1e101;
+      setTimeout(finish, 3000); // não trava o gerador se o truque falhar
+    };
     video.src = src;
   });
 }
