@@ -7,7 +7,7 @@ export const VIDEO_HEIGHT = 1920;
 export const VIDEO_FPS = 30;
 
 // Crossfade entre fotos (sobrepõe o fim de um segmento com o início do próximo)
-const CROSSFADE_MS = 800;
+export const CROSSFADE_MS = 800;
 
 // Intro dos overlays
 const MASK_FADE_START = 300;
@@ -38,7 +38,8 @@ export interface VideoConfig {
   segmentDurations?: number[];
 }
 
-export type MediaElement = HTMLImageElement | HTMLVideoElement;
+// Canvas = frame de vídeo já decodificado (exportação quadro a quadro)
+export type MediaElement = HTMLImageElement | HTMLVideoElement | HTMLCanvasElement | OffscreenCanvas;
 
 export interface LoadedAssets {
   media: MediaElement[];
@@ -49,7 +50,10 @@ function mediaSize(el: MediaElement): { w: number; h: number } {
   if (el instanceof HTMLVideoElement) {
     return { w: el.videoWidth || 1, h: el.videoHeight || 1 };
   }
-  return { w: el.naturalWidth || 1, h: el.naturalHeight || 1 };
+  if (el instanceof HTMLImageElement) {
+    return { w: el.naturalWidth || 1, h: el.naturalHeight || 1 };
+  }
+  return { w: el.width || 1, h: el.height || 1 };
 }
 
 export function getTotalDuration(photoCount: number): number {
@@ -198,6 +202,28 @@ function kenBurns(segment: SegmentState) {
   return { kbScale, kbPanX: panDir * 2 * p, kbPanY: -1 * p };
 }
 
+/**
+ * Alinha os <video> ao relógio da timeline: só o do segmento atual toca, os
+ * próximos esperam parados no primeiro frame. Só faz seek quando o desvio é
+ * grande — seek a cada frame é o que causaria engasgo.
+ */
+export function syncVideos(media: MediaElement[], durations: number[], tMs: number): void {
+  const active = getSegmentIndexAt(tMs, durations);
+  const offset = getSegmentOffsets(durations)[active] ?? 0;
+  media.forEach((el, i) => {
+    if (!(el instanceof HTMLVideoElement)) return;
+    if (i !== active) {
+      if (!el.paused) el.pause();
+      if (i > active && el.currentTime !== 0 && !el.seeking) el.currentTime = 0;
+      return;
+    }
+    const target = Math.max(0, (tMs - offset) / 1000);
+    const nearEnd = target > el.duration - 0.5;
+    if (!nearEnd && !el.seeking && Math.abs(el.currentTime - target) > 0.5) el.currentTime = target;
+    if (el.paused) el.play().catch(() => undefined);
+  });
+}
+
 // Intro: fade + slide-up com stagger. Retorna {alpha, offsetY} do item n.
 function textIntro(tMs: number, itemIndex: number, composto = false) {
   if (composto) return { alpha: 1, offsetY: 0 };
@@ -281,7 +307,7 @@ export function drawFrame(
     const el = assets.media[segment.index];
     if (!el) continue;
     const settings = config.imageSettings[segment.index];
-    const isVideo = el instanceof HTMLVideoElement;
+    const isVideo = !(el instanceof HTMLImageElement);
     const { kbScale, kbPanX, kbPanY } = isVideo
       ? { kbScale: 1, kbPanX: 0, kbPanY: 0 }
       : kenBurns(segment);

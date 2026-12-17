@@ -29,7 +29,6 @@ import {
   LoadedAssets,
   MediaElement,
   drawFrame,
-  getTotalDuration,
   loadFonts,
   loadImage,
   loadVideo,
@@ -37,8 +36,10 @@ import {
   getSegmentOffsets,
   getSegmentIndexAt,
   MAX_VIDEO_DURATION_MS,
+  syncVideos,
 } from "@/lib/prefeitura/videoTimeline";
 import { exportVideo, pickSupportedMimeType } from "@/hooks/useCanvasVideoExport";
+import { exportVideoOffline } from "@/lib/prefeitura/videoExportOffline";
 
 const CUSTOM_MASKS = [
   "/prefeitura-assets/mascaras/CAPA PARA INSTA - MASK LOGO color.png",
@@ -160,15 +161,9 @@ const GeradorVideo = ({ embutido = false }: { embutido?: boolean } = {}) => {
     return true;
   }, [photoCount, backgroundMedia]);
 
-  // Sincroniza os vídeos de fundo com o estado do preview
-  const setVideosPlaying = useCallback((playing: boolean) => {
-    const assets = assetsRef.current;
-    if (!assets) return;
-    for (const el of assets.media) {
-      if (el instanceof HTMLVideoElement) {
-        if (playing) el.play().catch(() => undefined);
-        else el.pause();
-      }
+  const pauseVideos = useCallback(() => {
+    for (const el of assetsRef.current?.media ?? []) {
+      if (el instanceof HTMLVideoElement) el.pause();
     }
   }, []);
 
@@ -259,10 +254,10 @@ const GeradorVideo = ({ embutido = false }: { embutido?: boolean } = {}) => {
   // Loop de reprodução do preview
   useEffect(() => {
     if (!isPlaying) {
-      setVideosPlaying(false);
+      pauseVideos();
       return;
     }
-    setVideosPlaying(true);
+    let lastUiUpdate = 0;
     playStartRef.current = performance.now() - previewTimeRef.current;
     const loop = () => {
       let t = performance.now() - playStartRef.current;
@@ -272,13 +267,22 @@ const GeradorVideo = ({ embutido = false }: { embutido?: boolean } = {}) => {
         t = 0;
       }
       previewTimeRef.current = t;
-      setPreviewTime(t);
+      // O relógio da tela não precisa de 60 atualizações/s: re-renderizar a
+      // página inteira a cada frame roubava tempo do vídeo.
+      const now = performance.now();
+      if (now - lastUiUpdate > 100) {
+        lastUiUpdate = now;
+        setPreviewTime(t);
+      }
+      const assets = assetsRef.current;
+      const durations = configRef.current?.segmentDurations;
+      if (assets && durations) syncVideos(assets.media, durations, t);
       drawPreviewFrame(t);
       rafRef.current = requestAnimationFrame(loop);
     };
     rafRef.current = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(rafRef.current);
-  }, [isPlaying, totalDuration, drawPreviewFrame, setVideosPlaying]);
+  }, [isPlaying, totalDuration, drawPreviewFrame, pauseVideos]);
 
   const seekPreview = (tMs: number) => {
     previewTimeRef.current = tMs;
@@ -418,41 +422,31 @@ const GeradorVideo = ({ embutido = false }: { embutido?: boolean } = {}) => {
       if (!ctx) throw new Error("Canvas 2D indisponível");
       await loadFonts();
 
-      // Gravação é em tempo real: cada vídeo recomeça do zero quando o segmento
-      // dele entra (antes todos tocavam juntos desde o início, e o 2º vídeo já
-      // chegava adiantado no próprio segmento).
-      for (const el of assets.media) {
-        if (el instanceof HTMLVideoElement) {
-          el.pause();
-          el.currentTime = 0;
-        }
-      }
-      let activeSegment = -1;
-      const startSegment = (idx: number) => {
-        const el = assets.media[idx];
-        if (el instanceof HTMLVideoElement) {
-          el.currentTime = 0;
-          el.play().catch(() => undefined);
-        }
-      };
-
-      const result = await exportVideo({
-        canvas: exportCanvas,
-        durationMs: totalDuration,
-        draw: (tMs) => {
-          const idx = getSegmentIndexAt(tMs, segmentDurations);
-          if (idx !== activeSegment) {
-            activeSegment = idx;
-            startSegment(idx);
-            // Crossfade: o próximo já aparece nos últimos instantes do atual
-            if (idx + 1 < photoCount) startSegment(idx + 1);
-          }
-          drawFrame(ctx, assets, config, tMs);
-        },
+      pauseVideos();
+      let result = await exportVideoOffline({
+        assets,
+        config,
+        segmentDurations,
         onProgress: setExportProgress,
+      }).catch((error) => {
+        console.warn("[GeradorVideo] exportação quadro a quadro falhou, gravando em tempo real:", error);
+        return null;
       });
 
-      setVideosPlaying(false);
+      if (!result) {
+        toast.info("Este navegador vai gravar em tempo real. Deixe esta aba aberta até terminar.");
+        result = await exportVideo({
+          canvas: exportCanvas,
+          durationMs: totalDuration,
+          draw: (tMs) => {
+            syncVideos(assets.media, segmentDurations, tMs);
+            drawFrame(ctx, assets, config, tMs);
+          },
+          onProgress: setExportProgress,
+        });
+      }
+
+      pauseVideos();
 
       const filename = `videoprefeitura_${String(Date.now()).slice(-4)}.${result.extension}`;
       saveAs(result.blob, filename);
@@ -797,8 +791,7 @@ const GeradorVideo = ({ embutido = false }: { embutido?: boolean } = {}) => {
             </Button>
             {isExporting && (
               <p className="text-xs text-muted-foreground text-center">
-                A gravação leva {formatTime(totalDuration)} (tempo real). Não troque de aba durante
-                a gravação.
+                Montando o vídeo quadro a quadro. Deixe esta página aberta até terminar.
               </p>
             )}
             {mimeInfo?.extension === "webm" && !isExporting && (
