@@ -1,4 +1,4 @@
-import { useState, useRef } from "react";
+import { useState, useRef, useEffect } from "react";
 import { backupImageToHostGator } from '@/hooks/useImageBackup';
 import html2canvas from "html2canvas";
 import { saveAs } from "file-saver";
@@ -86,6 +86,55 @@ const StoriesNoticia = () => {
   const [manchete, setManchete] = useState("");
   const [colorPreset, setColorPreset] = useState<ColorPreset>(COLOR_PRESETS[0]);
   const [maskImage, setMaskImage] = useState<string>(MASKS[0]);
+  // Máscara com a tarjinha azul original apagada (ver efeito abaixo)
+  const [maskLimpa, setMaskLimpa] = useState<string | null>(null);
+
+  // A máscara traz, além da logo, um degradê suave em toda a área e a tarjinha
+  // azul do rodapé (x229-851, últimos 26px). Recortar um retângulo para sumir
+  // com a tarjinha também arrancava o degradê dali, e em foto clara aparecia um
+  // retângulo mais claro em volta da tarjinha nova. Aqui a tarjinha é apagada
+  // pixel a pixel, continuando o degradê dos dois lados — sem buraco.
+  useEffect(() => {
+    let cancelado = false;
+    setMaskLimpa(null);
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => {
+      if (cancelado) return;
+      try {
+        const canvas = document.createElement("canvas");
+        canvas.width = img.naturalWidth;
+        canvas.height = img.naturalHeight;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return;
+        ctx.drawImage(img, 0, 0);
+        const x0 = 226;
+        const w = 628; // colunas 226..853: as duas pontas ficam fora da tarjinha
+        const h = 30;
+        const faixa = ctx.getImageData(x0, canvas.height - h, w, h);
+        const d = faixa.data;
+        for (let y = 0; y < h; y++) {
+          const esq = y * w * 4;
+          const dir = (y * w + w - 1) * 4;
+          for (let x = 1; x < w - 1; x++) {
+            const k = x / (w - 1);
+            const i = (y * w + x) * 4;
+            for (let c = 0; c < 4; c++) {
+              d[i + c] = Math.round(d[esq + c] + (d[dir + c] - d[esq + c]) * k);
+            }
+          }
+        }
+        ctx.putImageData(faixa, x0, canvas.height - h);
+        setMaskLimpa(canvas.toDataURL("image/png"));
+      } catch (error) {
+        console.warn("[StoriesNoticia] não foi possível limpar a máscara:", error);
+      }
+    };
+    img.src = maskImage;
+    return () => {
+      cancelado = true;
+    };
+  }, [maskImage]);
   const [logoPost, setLogoPost] = useState<typeof LOGOS_POST[number]>(LOGOS_POST[0]);
   const [gradientIntensity, setGradientIntensity] = useState<number>(100);
   const [fontSizeOverride, setFontSizeOverride] = useState<number | null>(null);
@@ -353,17 +402,20 @@ const StoriesNoticia = () => {
         }}
       />
 
-      {/* Story: máscara 9:16 original em altura total, renderizada em 3 janelas de
-          recorte que excluem só o retângulo da tarjinha azul original (x227-853,
-          últimos 30px) — assim a tarjinha nova pode ser menor sem sobra azul.
+      {/* Story: máscara 9:16 em altura total, já sem a tarjinha azul original
+          (maskLimpa) — assim a tarjinha nova pode ser menor sem sobra azul.
           Post: logo avulsa no topo-direita (a máscara corta feio no frame 4:5). */}
       {format === "story" ? (
         <>
-          {[
-            { left: 0, width: 227, height: fmt.height, imgLeft: 0 },
-            { left: 853, width: fmt.width - 853, height: fmt.height, imgLeft: -853 },
-            { left: 227, width: 626, height: fmt.height - 30, imgLeft: -227 },
-          ].map((win, i) => (
+          {(maskLimpa
+            ? [{ left: 0, width: fmt.width, height: fmt.height, imgLeft: 0 }]
+            : [
+                // Reserva enquanto a máscara limpa não fica pronta
+                { left: 0, width: 227, height: fmt.height, imgLeft: 0 },
+                { left: 853, width: fmt.width - 853, height: fmt.height, imgLeft: -853 },
+                { left: 227, width: 626, height: fmt.height - 30, imgLeft: -227 },
+              ]
+          ).map((win, i) => (
             <div
               key={i}
               style={{
@@ -377,7 +429,7 @@ const StoriesNoticia = () => {
               }}
             >
               <img
-                src={maskImage}
+                src={maskLimpa ?? maskImage}
                 alt=""
                 crossOrigin="anonymous"
                 style={{
